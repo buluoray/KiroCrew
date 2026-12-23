@@ -1,0 +1,91 @@
+# Temporary, fork only (never in #53041): Mobile Safari in an iOS Simulator,
+# Zoom Level 150% with no reload, rotation, and the keyboard once.
+name: ios-sim-zoom
+on:
+  push:
+    branches: [sim-zoom-rotation]
+permissions:
+  contents: read
+jobs:
+  sim:
+    # The Intel image got furthest in run 51203130584; arm64 found no runner.
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build the dashboard and install the gateway
+        run: |
+          cd website && npm ci --no-audit --no-fund && npm run build && cd ..
+          rm -rf src/kiro_crew/static/dist && mkdir -p src/kiro_crew/static && cp -R website/dist src/kiro_crew/static/dist
+          python -m pip install -e .
+          python -m compileall -q src/kiro_crew
+      - name: Warm start the gateway once (same home as the real start)
+        run: |
+          mkdir -p "$RUNNER_TEMP/gw/h" "$RUNNER_TEMP/gw/kc"
+          HOME="$RUNNER_TEMP/gw/h" KIROCREW_HOME="$RUNNER_TEMP/gw/kc" PYTHONUNBUFFERED=1 python -m kiro_crew gateway --port 7931 --json-ready > "$RUNNER_TEMP/warm.log" 2>&1 &
+          pid=$!
+          start=$(date +%s)
+          for i in $(seq 1 450); do grep -q '^KIROCREW_READY:' "$RUNNER_TEMP/warm.log" && break; kill -0 $pid 2>/dev/null || break; sleep 2; done
+          if grep -q '^KIROCREW_READY:' "$RUNNER_TEMP/warm.log"; then
+            echo "warm start ready after $(( $(date +%s) - start )) s"
+            kill $pid; wait $pid 2>/dev/null || true
+          else
+            echo 'warm start did not reach its ready line; gateway log:'
+            grep -v KIROCREW_READY "$RUNNER_TEMP/warm.log" | tail -80
+            kill $pid 2>/dev/null || true
+            exit 1
+          fi
+      - name: Boot an iPhone simulator with the software keyboard on
+        id: sim
+        run: |
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          xcrun simctl list runtimes
+          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c "import json,sys; r=[x for x in json.load(sys.stdin)['runtimes'] if x['platform']=='iOS' and x['isAvailable']]; r.sort(key=lambda x: [int(p) for p in x['version'].split('.')]); print(r[-1]['identifier'])")
+          UDID=$(xcrun simctl create zoom-sim "iPhone 16" "$RUNTIME")
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          open -a Simulator
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          echo "runtime=$RUNTIME" >> "$GITHUB_OUTPUT"
+          xcrun simctl list devices booted
+      - name: Install Appium with the XCUITest driver
+        run: |
+          npm install -g appium@latest && appium --version
+          appium driver install xcuitest
+          nohup appium --port 4723 > "$RUNNER_TEMP/appium.log" 2>&1 &
+          sleep 10
+      - name: Run the zoom, rotation and keyboard check
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          {
+            echo "code under test (the PR commit, parent of the workflow commit): $(git rev-parse HEAD^)"
+            echo "workflow commit: $GITHUB_SHA"
+            echo "runtime: ${{ steps.sim.outputs.runtime }}"
+            xcrun simctl list devices booted
+            sw_vers
+            xcodebuild -version
+          } > "$RUNNER_TEMP/out/device.txt"
+          cat "$RUNNER_TEMP/out/device.txt"
+          cp .github/sim/sim-run.mjs .github/sim/sim-steps.mjs "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP" && npm init -y >/dev/null && npm install webdriverio@9 --no-audit --no-fund >/dev/null
+          # sim-run.mjs starts the gateway itself, after the Appium session is up:
+          # the sign-in link is short-lived and the first session builds
+          # WebDriverAgent for minutes. Its log is written without the ready line.
+          node sim-run.mjs "$RUNNER_TEMP/out" "${{ steps.sim.outputs.udid }}" "$RUNNER_TEMP/gw"
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-sim-zoom-macos-15-intel
+          path: |
+            ${{ runner.temp }}/out
+            ${{ runner.temp }}/appium.log
