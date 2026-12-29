@@ -5,6 +5,8 @@ name: tmp signed launcher check
 on:
   push:
     branches: [tmp/signed-launcher-check]
+  pull_request:
+    branches: [tmp/signed-launcher-base]
 permissions:
   contents: read
 jobs:
