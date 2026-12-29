@@ -1,0 +1,77 @@
+name: tmp signed launcher check
+# Throwaway, fork only. Does a launcher (distlib stub + #! + zip) still start
+# after an Authenticode signature is appended? Uses a self-signed certificate
+# made in this job. No secrets.
+on:
+  push:
+    branches: [tmp/signed-launcher-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Sign launchers with a throwaway certificate and start them
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m venv v
+          & v\Scripts\python.exe -m pip install --disable-pip-version-check httpx[cli]
+          Copy-Item v\Scripts\httpx.exe v\Scripts\frozen.exe
+          Copy-Item v\Scripts\httpx.exe v\Scripts\kcprobe.exe
+          # Same function the bundle build uses; the venv keeps python.exe in
+          # Scripts\, so put a copy of the relocated layout beside a real bundle root.
+          $root = "bundle"
+          $py = (python -c "import sys; print(sys.base_prefix)")
+          Copy-Item -Recurse $py $root
+          New-Item -ItemType Directory -Force "$root\bin", "$root\Scripts" | Out-Null
+          Copy-Item v\Scripts\kcprobe.exe "$root\bin\kirocrew.exe"
+          python -c "import pathlib,sys; sys.path.insert(0,'packaging'); import relocate_windows_scripts as r; p=pathlib.Path(r'bundle/bin/kirocrew.exe'); prefix,at=r._shebang_offset(p); p.write_bytes(r.relocated_launcher(prefix[:at]))"
+          Set-Content -Encoding ascii "$root\bin\kirocrew-script.py" 'import json, sys; print(json.dumps(sys.argv[1:])); sys.exit(7)'
+
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=kc-throwaway" -CertStoreLocation Cert:\CurrentUser\My
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+
+          function Run($label, $exe, $argList) {
+            $got = (& $exe @argList 2>&1) -join "`n"
+            Write-Host "$label exit=$LASTEXITCODE out=$got"
+            return @($LASTEXITCODE, $got)
+          }
+          $three = "line one`nline two`nline three"
+          $argList = @($three, "--later", "a&b", "%OS%", "two words")
+          $failed = $false
+          foreach ($t in @(
+              @{ n = "relocated"; p = "$root\bin\kirocrew.exe"; a = $argList; want = 7 },
+              @{ n = "pip-original"; p = "v\Scripts\frozen.exe"; a = @("--help"); want = 0 })) {
+            $before = Run "$($t.n) unsigned" $t.p $t.a
+            foreach ($how in "ps", "signtool") {
+              Copy-Item $t.p "$($t.p).orig" -Force
+              if ($how -eq "ps") {
+                Set-AuthenticodeSignature -FilePath $t.p -Certificate $cert -HashAlgorithm SHA256 | Out-Null
+              } else {
+                & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $t.p
+                if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+              }
+              $sig = Get-AuthenticodeSignature $t.p
+              $grew = (Get-Item $t.p).Length - (Get-Item "$($t.p).orig").Length
+              Write-Host "$($t.n) $how signer=$($sig.SignerCertificate.Subject) grew=$grew"
+              if (-not $sig.SignerCertificate -or $grew -le 0) { throw "no signature was added" }
+              $after = Run "$($t.n) signed-$how" $t.p $t.a
+              if ($after[0] -ne $t.want -or $after[1] -cne $before[1]) { $failed = $true }
+              Copy-Item "$($t.p).orig" $t.p -Force
+            }
+          }
+          # A production signature carries a chain and a timestamp, so it is
+          # larger than a self-signed one. Append 32 KB to stand in for that.
+          $p = "$root\bin\kirocrew.exe"
+          [IO.File]::WriteAllBytes("$p", [byte[]]([IO.File]::ReadAllBytes($p) + [byte[]]::new(32768)))
+          $big = Run "relocated +32KB" $p $argList
+          if ($big[0] -ne 7) { Write-Host "::warning::32 KB of appended bytes breaks the launcher" }
+          if ($failed) { throw "a signed launcher did not behave as the unsigned one" }
